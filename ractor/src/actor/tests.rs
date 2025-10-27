@@ -278,6 +278,129 @@ async fn test_stop_does_not_terminate_async_work() {
     not(all(target_arch = "wasm32", target_os = "unknown")),
     tracing_test::traced_test
 )]
+async fn test_stop_does_not_terminate_child_async_work() {
+    struct ParentTestActor;
+
+    struct ChildTestActor;
+    struct ChildTestActorArgs {
+        post_stop_callback: Option<crate::concurrency::OneshotSender<()>>,
+    }
+
+    #[cfg_attr(feature = "async-trait", crate::async_trait)]
+    impl Actor for ParentTestActor {
+        type Msg = EmptyMessage;
+        type Arguments = ();
+        type State = ();
+
+        async fn pre_start(
+            &self,
+            _this_actor: crate::ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            _this_actor: ActorRef<Self::Msg>,
+            _message: Self::Msg,
+            _state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            Ok(())
+        }
+    }
+
+    impl Actor for ChildTestActor {
+        type Msg = EmptyMessage;
+        type Arguments = ChildTestActorArgs;
+        type State = ChildTestActorArgs;
+
+        async fn pre_start(
+            &self,
+            _this_actor: crate::ActorRef<Self::Msg>,
+            args: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(args)
+        }
+
+        async fn handle(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _message: Self::Msg,
+            _state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            crate::concurrency::sleep(Duration::from_millis(100)).await;
+            Ok(())
+        }
+
+        async fn post_stop(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            state
+                .post_stop_callback
+                .take()
+                .ok_or("post stop callback not set")?
+                .send(())
+                .map_err(|_| "Failed to send post stop callback")?;
+
+            Ok(())
+        }
+    }
+
+    let (parent_actor, parent_handle) = Actor::spawn(None, ParentTestActor, ())
+        .await
+        .expect("Actor failed to start");
+
+    let (post_stop_callback_sender, post_stop_callback_receiver) = crate::concurrency::oneshot();
+    let (child_actor, child_handle) = parent_actor
+        .spawn_linked(
+            None,
+            ChildTestActor,
+            ChildTestActorArgs {
+                post_stop_callback: Some(post_stop_callback_sender),
+            },
+        )
+        .await
+        .expect("Failed to spawn child actor");
+
+    // send a work message followed by a stop message
+    child_actor
+        .send_message(EmptyMessage)
+        .expect("Failed to send message to actor");
+    crate::concurrency::sleep(Duration::from_millis(10)).await;
+    parent_actor.stop(None);
+
+    // async work should complete, so we're still "running" sleeping
+    crate::concurrency::sleep(Duration::from_millis(10)).await;
+
+    assert_eq!(ActorStatus::Running, parent_actor.get_status());
+    assert!(!parent_handle.is_finished());
+
+    // child actor should still be running
+    assert_eq!(ActorStatus::Running, child_actor.get_status());
+    assert!(!child_handle.is_finished());
+
+    periodic_check(
+        || ActorStatus::Stopped == parent_actor.get_status(),
+        Duration::from_millis(500),
+    )
+    .await;
+
+    // post_stop should get called
+    assert!(parent_handle.is_finished());
+
+    post_stop_callback_receiver
+        .await
+        .expect("Post stop callback failed");
+}
+
+#[crate::concurrency::test]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    tracing_test::traced_test
+)]
 async fn test_kill_terminates_supervision_work() {
     struct TestActor;
 
